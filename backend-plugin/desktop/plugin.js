@@ -834,41 +834,85 @@ async function fetchGatewayModels() {
 }
 
 function ensurePopupStyles() {
-  if (document.getElementById("insight-popup-styles")) return;
-  const s = document.createElement("style");
-  s.id = "insight-popup-styles";
+  // Hot reload leaves the previous #insight-popup-styles in document.head.
+  // Returning early would keep the stale rules (align-self:stretch on the
+  // separator, no max-content size) over the ones this version needs.
+  let s = document.getElementById("insight-popup-styles");
+  if (!s) {
+    s = document.createElement("style");
+    s.id = "insight-popup-styles";
+    document.head.appendChild(s);
+  }
   s.textContent =
     `@keyframes insight-popup-in{from{opacity:0;translate:0 5px;scale:.96}to{opacity:1;translate:0 0;scale:1}}` +
     `.insight-popup{--insight-surface:color-mix(in srgb,var(--ui-bg-elevated) 92%,transparent);` +
+    `position:fixed;display:flex;flex-direction:row;flex-wrap:nowrap;width:max-content;height:max-content;bottom:auto;right:auto;` +
+    `max-width:min(92vw,520px);align-items:center;gap:2px;padding:3px;` +
     `background:var(--insight-surface);color:var(--ui-text-primary);` +
     `border:1px solid var(--ui-stroke-secondary);border-radius:var(--radius-lg);` +
     `box-shadow:var(--shadow-nous);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);` +
     `animation:insight-popup-in .12s ease-out;transform-origin:bottom center}` +
+    `.insight-popup button{flex:0 0 auto;width:auto;white-space:nowrap}` +
+    `.insight-popup button.insight-btn{display:inline-flex;align-items:center;gap:4px;border:0;margin:0;` +
+    `background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:12px;line-height:16px;` +
+    `padding:4px 8px;border-radius:var(--radius-md);cursor:pointer}` +
+    `.insight-popup button.insight-btn:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}` +
+    `.insight-popup button.insight-btn.primary{background:color-mix(in srgb,var(--color-primary) 22%,var(--ui-bg-elevated));color:var(--ui-text-primary)}` +
+    `.insight-popup button.insight-btn.primary:hover{background:color-mix(in srgb,var(--color-primary) 32%,var(--ui-bg-elevated));color:var(--ui-text-primary)}` +
+    `.insight-popup button.insight-btn .codicon{font-size:13px;line-height:1}` +
     `.insight-popup-arrow{position:absolute;bottom:-6px;left:50%;width:16px;height:7px;` +
     `transform:translateX(-50%);background:var(--insight-surface);` +
     `clip-path:polygon(0 0,100% 0,50% 100%)}` +
-    `.insight-popup-sep{width:1px;align-self:stretch;margin:3px 1px;background:var(--ui-stroke-secondary)}`;
-  document.head.appendChild(s);
+    `.insight-popup-sep{width:1px;height:16px;align-self:center;flex:0 0 auto;margin:3px 1px;background:var(--ui-stroke-secondary)}`;
 }
 
 function SelectionPopupHost() {
   const [popup, setPopup] = useState(null);
-  const [dx, setDx] = useState(0);
-  const popupRef = useRef(null);
+  const popupHostRef = useRef(null);
+  const holdClearRef = useRef(false);
   const panelOpen = useValue(panelOpenAtom);
 
   useEffect(() => {
     ensurePopupStyles();
-    const onMouseUp = () => {
+    // The status bar (statusBar.right) is a flex row: items-stretch,
+    // overflow-x-clip, height h-5. A position:fixed popup rendered as a
+    // React child of that subtree is stretched on the cross axis (measured
+    // ~178×974). No ancestor transform or backdrop-filter is involved.
+    // Plugins cannot import react-dom, so the node is created here and
+    // attached to document.body. The host itself is taken out of flow so
+    // it does not add a box under #root.
+    const host = document.createElement("div");
+    host.setAttribute("data-insight", "1");
+    host.style.position = "fixed";
+    host.style.left = "0";
+    host.style.top = "0";
+    host.style.width = "0";
+    host.style.height = "0";
+    host.style.overflow = "visible";
+    host.style.zIndex = "130";
+    document.body.appendChild(host);
+    popupHostRef.current = host;
+    return () => {
+      host.remove();
+      popupHostRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const inside = (e) => !!(e.target && e.target.closest && e.target.closest("[data-insight]"));
+    const onMouseUp = (e) => {
+      // Releasing on the popup must not rebuild it. A rebuild detaches the
+      // button before the browser dispatches click, so Respond never runs.
+      if (inside(e)) return;
       const frag = currentSelectionFragment();
       if (!frag) { setPopup(null); return; }
       const md = serializeFragment(frag);
       if (!md.trim()) { setPopup(null); return; }
       const r = window.getSelection().getRangeAt(0).getBoundingClientRect();
       setPopup({ x: r.left + r.width / 2, y: r.top, md });
-      setDx(0);
     };
     const onSelChange = () => {
+      if (holdClearRef.current) return;
       if (window.getSelection().isCollapsed) setPopup(null);
     };
     const onKey = (e) => {
@@ -878,9 +922,9 @@ function SelectionPopupHost() {
       }
     };
     const onMouseDown = (e) => {
-      if (!e.target || !e.target.closest || !e.target.closest("[data-insight]")) {
-        setPopup(null);
-      }
+      const hit = inside(e);
+      holdClearRef.current = hit;
+      if (!hit) setPopup(null);
     };
     const onScroll = () => setPopup(null);
 
@@ -900,70 +944,86 @@ function SelectionPopupHost() {
   }, []);
 
   useLayoutEffect(() => {
-    if (!popup || !popupRef.current) return;
-    const half = popupRef.current.offsetWidth / 2 + 8;
+    const host = popupHostRef.current;
+    if (!host) return;
+    host.replaceChildren();
+    if (!popup) return;
+    ensurePopupStyles();
+
+    const bar = document.createElement("div");
+    bar.className = "insight-popup";
+    bar.setAttribute("data-insight", "1");
+    bar.style.position = "fixed";
+    bar.style.left = popup.x + "px";
+    bar.style.top = Math.max(8, popup.y - 12) + "px";
+    bar.style.bottom = "auto";
+    bar.style.right = "auto";
+    bar.style.transform = "translate(-50%, -100%)";
+    bar.style.zIndex = "130";
+    bar.style.display = "flex";
+    bar.style.flexDirection = "row";
+    bar.style.flexWrap = "nowrap";
+    bar.style.alignItems = "center";
+    bar.style.width = "max-content";
+    bar.style.height = "max-content";
+    bar.style.gap = "2px";
+    bar.style.padding = "3px";
+    // Keep the chat selection through the click. Define reads
+    // window.getSelection() in its click handler; the button's default
+    // mousedown would collapse that range first.
+    bar.addEventListener("mousedown", (e) => e.preventDefault());
+
+    const arrow = document.createElement("span");
+    arrow.className = "insight-popup-arrow";
+
+    const quoted = buildQuote(popup.md);
+    const respond = document.createElement("button");
+    respond.type = "button";
+    respond.className = "insight-btn primary";
+    respond.title = "Insert as quoted response";
+    respond.setAttribute("data-insight", "1");
+    const respondIcon = document.createElement("i");
+    respondIcon.className = "codicon codicon-reply";
+    respondIcon.setAttribute("aria-hidden", "true");
+    respond.append(respondIcon, document.createTextNode("Respond"));
+    respond.addEventListener("click", () => {
+      insertQuoteIntoComposer(quoted);
+      setPopup(null);
+    });
+
+    const sep = document.createElement("span");
+    sep.className = "insight-popup-sep";
+    sep.style.alignSelf = "center";
+    sep.style.height = "16px";
+    sep.style.width = "1px";
+    sep.style.flex = "0 0 auto";
+
+    const defineBtn = document.createElement("button");
+    defineBtn.type = "button";
+    defineBtn.className = "insight-btn";
+    defineBtn.title = "Define in the side panel";
+    defineBtn.setAttribute("data-insight", "1");
+    const defineIcon = document.createElement("i");
+    defineIcon.className = "codicon codicon-book";
+    defineIcon.setAttribute("aria-hidden", "true");
+    defineBtn.append(defineIcon, document.createTextNode("Define"));
+    defineBtn.addEventListener("click", () => {
+      setPopup(null);
+      defineSelection();
+    });
+
+    bar.append(arrow, respond, sep, defineBtn);
+    host.appendChild(bar);
+
+    const half = bar.offsetWidth / 2 + 8;
     const limit = Math.max(half, window.innerWidth - half);
-    setDx(Math.min(Math.max(popup.x, half), limit) - popup.x);
+    const dx = Math.min(Math.max(popup.x, half), limit) - popup.x;
+    bar.style.left = (popup.x + dx) + "px";
   }, [popup]);
 
-  const quoted = popup ? buildQuote(popup.md) : "";
-  const popupStyle = popup
-    ? {
-        position: "fixed",
-        left: popup.x + dx + "px",
-        top: Math.max(8, popup.y - 12) + "px",
-        transform: "translate(-50%, -100%)",
-        zIndex: 130,
-        display: "flex",
-        alignItems: "center",
-        gap: "2px",
-        padding: "3px",
-      }
-    : {};
-
-  return React.createElement(
-    React.Fragment,
-    null,
-    popup &&
-      React.createElement(
-        "div",
-        {
-          "data-insight": "1",
-          ref: popupRef,
-          className: "insight-popup",
-          style: popupStyle,
-          onMouseDown: (e) => e.stopPropagation(),
-        },
-        React.createElement("span", { key: "arrow", className: "insight-popup-arrow" }),
-        React.createElement(
-          Button,
-          {
-            key: "respond",
-            size: "sm",
-            variant: "default",
-            title: "Insert as quoted response",
-            onClick: () => { insertQuoteIntoComposer(quoted); setPopup(null); },
-          },
-          React.createElement(Codicon, { name: "reply", size: 13 }),
-          "Respond"
-        ),
-        React.createElement("span", { key: "sep", className: "insight-popup-sep" }),
-        React.createElement(
-          Button,
-          {
-            key: "define",
-            size: "sm",
-            variant: "ghost",
-            title: "Define in the side panel",
-            onClick: () => { setPopup(null); defineSelection(); },
-          },
-          React.createElement(Codicon, { name: "book", size: 13 }),
-          "Define"
-        )
-      ),
-    panelOpen &&
-      React.createElement(DefsPane, { onClose: () => panelOpenAtom.set(false) })
-  );
+  return panelOpen
+    ? React.createElement(DefsPane, { onClose: () => panelOpenAtom.set(false) })
+    : null;
 }
 
 function DefsPane({ onClose }) {
